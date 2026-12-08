@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <vector>
 
 namespace x360::modules {
 
@@ -13,84 +14,105 @@ namespace {
 
 using bytes::Buffer;
 
+// XUIZ / XZP container (Xbox 360 dashboard skin, Aurora / Freestyle Dash).
+//
+//   0x00  "XUIZ"
+//   0x04  flags/version   (u32 BE, 1 on every observed file)
+//   0x08  total size      (u32 BE, equals the file size)
+//   0x0C  unknown         (u32 BE, 0)
+//   0x10  table size      (u32 BE, byte length of the directory table)
+//   0x14  entry count     (u16 BE)
+//   0x16  directory table (entry count records)
+//   0x16 + table size     file data, addressed by each entry's offset
+//
+// Each record: length (u32 BE), offset (u32 BE, relative to the data base),
+// name length in characters (u8), then the name as UTF-16 big-endian.
+// File data begins at 0x16 + table size; offsets are cumulative and unpadded.
+constexpr size_t kHeaderSize = 0x16;
+
 struct Header {
-    uint32_t version = 0;
-    uint32_t declaredSize = 0;
     uint32_t flags = 0;
-    uint32_t tableOffset = 0;
+    uint32_t declaredSize = 0;
+    uint32_t unknown = 0;
+    uint32_t tableSize = 0;
     uint16_t entryCount = 0;
-    uint16_t field24 = 0;
 };
 
 struct Entry {
-    size_t offset = 0;
+    uint32_t length = 0;
+    uint32_t offset = 0;
     std::string name;
-    uint8_t flags = 0;
-    uint32_t meta1 = 0; // raw u32 LE from the 7-byte record trailer
-    uint16_t meta2 = 0; // raw u16 BE from the 7-byte record trailer
 };
 
 Header parseHeader(const Buffer& d) {
-    if (d.size() < 30 || bytes::ascii(d, 0, 4) != "XUIZ") {
+    if (d.size() < kHeaderSize || bytes::ascii(d, 0, 4) != "XUIZ") {
         throw std::runtime_error("not an XUIZ/XZP file (bad magic)");
     }
     Header h;
-    h.version = bytes::u32be(d, 4);
+    h.flags = bytes::u32be(d, 4);
     h.declaredSize = bytes::u32be(d, 8);
-    h.flags = bytes::u32be(d, 12);
-    h.tableOffset = bytes::u32be(d, 16);
+    h.unknown = bytes::u32be(d, 12);
+    h.tableSize = bytes::u32be(d, 16);
     h.entryCount = bytes::u16be(d, 20);
-    h.field24 = bytes::u16be(d, 24);
     return h;
+}
+
+size_t dataBase(const Header& h) {
+    return kHeaderSize + static_cast<size_t>(h.tableSize);
 }
 
 std::vector<Entry> parseEntries(const Buffer& d, const Header& h) {
     std::vector<Entry> out;
-    size_t off = 30;
+    const size_t tableStart = kHeaderSize;
+    const size_t tableEnd = std::min<size_t>(tableStart + static_cast<size_t>(h.tableSize), d.size());
+    size_t p = tableStart;
+    out.reserve(h.entryCount);
     for (uint16_t i = 0; i < h.entryCount; ++i) {
-        if (off + 2 > d.size()) break;
-        const uint16_t len = bytes::u16le(d, off);
-        if (len == 0 || len > 1024) break;
-        const size_t meta = off + 2 + static_cast<size_t>(len) * 2;
-        if (meta + 7 > d.size()) break;
-
+        if (p + 9 > tableEnd) break;
         Entry e;
-        e.offset = off;
-        e.name = bytes::utf16le(d, off + 2, len);
-        e.flags = d[meta];
-        e.meta1 = bytes::u32le(d, meta + 1);
-        e.meta2 = bytes::u16be(d, meta + 5);
+        e.length = bytes::u32be(d, p);
+        e.offset = bytes::u32be(d, p + 4);
+        const size_t nameChars = d[p + 8];
+        p += 9;
+        if (nameChars == 0 || p + nameChars * 2 > tableEnd) break;
+        e.name = bytes::utf16be(d, p, nameChars);
+        p += nameChars * 2;
         out.push_back(std::move(e));
-        off = meta + 7;
     }
     return out;
 }
 
-size_t findSignature(const Buffer& d, size_t start, const char* sig, size_t sigLen) {
-    if (start >= d.size() || sigLen > d.size() - start) return std::string::npos;
-    const auto end = d.end();
-    auto it = std::search(d.begin() + static_cast<std::ptrdiff_t>(start), end,
-                          reinterpret_cast<const uint8_t*>(sig),
-                          reinterpret_cast<const uint8_t*>(sig) + sigLen);
-    if (it == end) return std::string::npos;
-    return static_cast<size_t>(std::distance(d.begin(), it));
+bool inBounds(const Buffer& d, const Header& h, const Entry& e) {
+    const size_t base = dataBase(h);
+    const size_t abs = base + static_cast<size_t>(e.offset);
+    return abs <= d.size() && static_cast<size_t>(e.length) <= d.size() - abs;
 }
 
-size_t findXuib(const Buffer& d, const Header& h) {
-    const size_t start = std::min<size_t>(h.tableOffset, d.size());
-    return findSignature(d, start, "XUIB", 4);
+// Turn a container name into a safe path under outDir. Directory separators are
+// normalized and ".." components are dropped so an archive cannot escape outDir.
+std::filesystem::path entryPath(const std::filesystem::path& outDir, const std::string& name) {
+    std::string norm = name;
+    for (char& c : norm) {
+        if (c == '\\') c = '/';
+    }
+    std::filesystem::path rel;
+    for (const auto& part : std::filesystem::path(norm)) {
+        if (part == ".." || part == "/" || part.empty()) continue;
+        rel /= part;
+    }
+    return outDir / rel;
 }
 
 void printHeader(const Header& h, const Buffer& d) {
     std::cout << "Magic          XUIZ\n";
-    std::cout << "Version        " << h.version << '\n';
-    std::cout << "Declared size  " << h.declaredSize << " (file is " << d.size() << ")\n";
-    std::cout << "Flags          0x" << std::hex << h.flags << std::dec << '\n';
-    std::cout << "Table offset   " << h.tableOffset << '\n';
+    std::cout << "Flags/version  " << h.flags << '\n';
+    std::cout << "Declared size  " << h.declaredSize << " (file is " << d.size() << ")"
+              << (h.declaredSize == d.size() ? "" : "  [MISMATCH]") << '\n';
+    std::cout << "Field 0x0C     " << h.unknown << '\n';
+    std::cout << "Table size     " << h.tableSize << " bytes (from 0x16 to 0x" << std::hex
+              << (kHeaderSize + static_cast<size_t>(h.tableSize)) << std::dec << ")\n";
     std::cout << "Entries        " << h.entryCount << '\n';
-    std::cout << "Field 0x18     " << h.field24 << " (0x" << std::hex << h.field24 << std::dec << ")\n";
-    const size_t xuib = findXuib(d, h);
-    std::cout << "XUIB section   " << (xuib == std::string::npos ? "not found" : std::to_string(xuib)) << '\n';
+    std::cout << "Data base      0x" << std::hex << dataBase(h) << std::dec << '\n';
 }
 
 int cmdInfo(const std::vector<std::string>& a) {
@@ -101,8 +123,18 @@ int cmdInfo(const std::vector<std::string>& a) {
     const Buffer d = bytes::readFile(a[1]);
     const Header h = parseHeader(d);
     printHeader(h, d);
+
     const auto entries = parseEntries(d, h);
-    std::cout << "Parsed names   " << entries.size() << '\n';
+    uint64_t total = 0;
+    size_t bad = 0;
+    for (const auto& e : entries) {
+        total += e.length;
+        if (!inBounds(d, h, e)) ++bad;
+    }
+    std::cout << "Parsed entries " << entries.size() << " of " << h.entryCount
+              << (entries.size() == h.entryCount ? "" : "  [TRUNCATED]") << '\n';
+    std::cout << "Total payload  " << total << " bytes across " << entries.size() << " files\n";
+    if (bad) std::cout << "Out of bounds  " << bad << " entries\n";
     return 0;
 }
 
@@ -117,14 +149,16 @@ int cmdList(const std::vector<std::string>& a) {
     const std::string filter = a.size() > 2 ? a[2] : std::string{};
 
     size_t shown = 0;
+    uint64_t total = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
         const Entry& e = entries[i];
         if (!filter.empty() && e.name.find(filter) == std::string::npos) continue;
-        std::cout << std::dec << i << '\t' << e.meta1 << "\t0x" << std::hex << e.meta2
-                  << std::dec << "\t" << e.name << '\n';
+        std::cout << i << '\t' << e.length << "\t0x" << std::hex << e.offset << std::dec
+                  << '\t' << e.name << '\n';
+        total += e.length;
         ++shown;
     }
-    std::cerr << shown << " of " << entries.size() << " entries\n";
+    std::cerr << shown << " of " << entries.size() << " entries, " << total << " bytes\n";
     return 0;
 }
 
@@ -136,76 +170,120 @@ int cmdExtract(const std::vector<std::string>& a) {
     const Buffer d = bytes::readFile(a[1]);
     const Header h = parseHeader(d);
     const auto entries = parseEntries(d, h);
+    const std::filesystem::path outDir(a[2]);
+    const size_t base = dataBase(h);
 
-    std::filesystem::create_directories(a[2]);
-
-    std::string names;
+    std::filesystem::create_directories(outDir);
+    size_t files = 0, skipped = 0;
+    uint64_t bytes = 0;
     for (const auto& e : entries) {
-        names += e.name + "\t" + std::to_string(e.meta1) + "\n";
+        if (e.name.empty()) continue;
+        const bool isDir = e.name.back() == '\\' || e.name.back() == '/';
+        const auto path = entryPath(outDir, e.name);
+        if (isDir) {
+            std::filesystem::create_directories(path);
+            continue;
+        }
+        if (!inBounds(d, h, e)) {
+            ++skipped;
+            std::cerr << "skip (out of bounds): " << e.name << '\n';
+            continue;
+        }
+        if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+        bytes::writeFile(path.string(), d.data() + base + e.offset, e.length);
+        ++files;
+        bytes += e.length;
     }
-    const auto namesPath = std::filesystem::path(a[2]) / "names.txt";
-    bytes::writeFile(namesPath.string(), reinterpret_cast<const uint8_t*>(names.data()), names.size());
-
-    const size_t xuib = findXuib(d, h);
-    if (xuib != std::string::npos) {
-        const auto sectionPath = std::filesystem::path(a[2]) / "section.xuib";
-        bytes::writeFile(sectionPath.string(), d.data() + xuib, d.size() - xuib);
-        std::cout << "wrote " << sectionPath.string() << " (" << (d.size() - xuib) << " bytes)\n";
-    }
-    std::cout << "wrote " << namesPath.string() << " (" << entries.size() << " names)\n";
+    std::cout << "extracted " << files << " files (" << bytes << " bytes) into " << a[2] << '\n';
+    if (skipped) std::cout << "skipped " << skipped << " out-of-bounds entries\n";
     return 0;
 }
 
-int cmdCarve(const std::vector<std::string>& a) {
+void appendUtf16be(std::vector<uint8_t>& out, const std::string& s) {
+    for (unsigned char c : s) {
+        out.push_back(0);
+        out.push_back(c);
+    }
+}
+
+int cmdPack(const std::vector<std::string>& a) {
     if (a.size() < 3) {
-        std::cerr << "usage: x360tool xuiz carve <file.xzp> <outdir>\n";
+        std::cerr << "usage: x360tool xuiz pack <indir> <out.xzp>\n";
         return 1;
     }
-    const Buffer d = bytes::readFile(a[1]);
-    const Header h = parseHeader(d);
-    size_t pos = findXuib(d, h);
-    if (pos == std::string::npos) pos = 0;
-
-    std::filesystem::create_directories(a[2]);
-    const char pngSig[] = "\x89PNG\r\n\x1a\n";
-    const char ddsSig[] = "DDS ";
-    int written = 0;
-
-    while (pos < d.size() && written < 500) {
-        const size_t png = findSignature(d, pos, pngSig, 8);
-        const size_t dds = findSignature(d, pos, ddsSig, 4);
-        const bool usePng = png != std::string::npos && (dds == std::string::npos || png < dds);
-        const size_t at = usePng ? png : dds;
-        if (at == std::string::npos) break;
-
-        size_t end = std::string::npos;
-        std::string ext;
-        if (usePng) {
-            const size_t iend = findSignature(d, at + 8, "IEND", 4);
-            if (iend == std::string::npos || iend + 8 > d.size()) {
-                pos = at + 8;
-                continue;
-            }
-            end = iend + 8;
-            ext = ".png";
-        } else {
-            if (at + 8 > d.size()) break;
-            const uint32_t size = bytes::u32le(d, at + 4);
-            if (size == 0 || size > 64u * 1024u * 1024u || at + 4 + size > d.size()) {
-                pos = at + 4;
-                continue;
-            }
-            end = at + 4 + size;
-            ext = ".dds";
-        }
-
-        const auto path = std::filesystem::path(a[2]) /
-                          ("img_" + std::to_string(written) + ext);
-        bytes::writeFile(path.string(), d.data() + at, end - at);
-        ++written;
-        pos = end;
+    const std::filesystem::path inDir(a[1]);
+    if (!std::filesystem::is_directory(inDir)) {
+        std::cerr << "not a directory: " << a[1] << '\n';
+        return 1;
     }
-    std::cout << "carved " << written << " images into " << a[2] << '\n';
+
+    struct Item {
+        std::string name;
+        Buffer data;
+    };
+    std::vector<Item> items;
+    uint64_t totalData = 0;
+    for (const auto& de : std::filesystem::recursive_directory_iterator(inDir)) {
+        if (!de.is_regular_file()) continue;
+        std::string name = std::filesystem::relative(de.path(), inDir).generic_string();
+        std::replace(name.begin(), name.end(), '/', '\\');
+        if (name.size() > 255) {
+            std::cerr << "skip (name too long): " << name << '\n';
+            continue;
+        }
+        Item it;
+        it.data = bytes::readFile(de.path().string());
+        it.name = std::move(name);
+        totalData += it.data.size();
+        items.push_back(std::move(it));
+    }
+    std::sort(items.begin(), items.end(), [](const Item& x, const Item& y) { return x.name < y.name; });
+
+    if (items.size() > 0xffff) {
+        std::cerr << "too many files (max 65535)\n";
+        return 1;
+    }
+
+    // Build the directory table, then append the data.
+    std::vector<uint8_t> table;
+    uint32_t cursor = 0;
+    for (const auto& it : items) {
+        const uint32_t len = static_cast<uint32_t>(it.data.size());
+        const uint32_t off = cursor;
+        const uint8_t nameChars = static_cast<uint8_t>(it.name.size());
+        const uint8_t rec[9] = {
+            static_cast<uint8_t>(len >> 24), static_cast<uint8_t>(len >> 16),
+            static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len),
+            static_cast<uint8_t>(off >> 24), static_cast<uint8_t>(off >> 16),
+            static_cast<uint8_t>(off >> 8), static_cast<uint8_t>(off),
+            nameChars};
+        table.insert(table.end(), rec, rec + 9);
+        appendUtf16be(table, it.name);
+        cursor += len;
+    }
+
+    Buffer out;
+    out.reserve(kHeaderSize + table.size() + static_cast<size_t>(totalData));
+    const uint32_t outSize = static_cast<uint32_t>(kHeaderSize + table.size() + totalData);
+    auto push32 = [&out](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v >> 24));
+        out.push_back(static_cast<uint8_t>(v >> 16));
+        out.push_back(static_cast<uint8_t>(v >> 8));
+        out.push_back(static_cast<uint8_t>(v));
+    };
+    out.push_back('X'); out.push_back('U'); out.push_back('I'); out.push_back('Z');
+    push32(1);                                  // flags/version
+    push32(outSize);                            // total size
+    push32(0);                                  // unknown
+    push32(static_cast<uint32_t>(table.size()));// table size
+    out.push_back(static_cast<uint8_t>(items.size() >> 8));
+    out.push_back(static_cast<uint8_t>(items.size()));
+    out.insert(out.end(), table.begin(), table.end());
+    for (const auto& it : items) out.insert(out.end(), it.data.begin(), it.data.end());
+
+    bytes::writeFile(a[2], out.data(), out.size());
+    std::cout << "packed " << items.size() << " files (" << totalData << " bytes) into " << a[2]
+              << " (" << out.size() << " bytes)\n";
     return 0;
 }
 
@@ -224,11 +302,11 @@ int cmdDump(const std::vector<std::string>& a) {
 } // namespace
 
 void XuizTool::printHelp() const {
-    std::cout << "  xuiz info   <file.xzp>                 header + section info\n"
-                 "  xuiz list   <file.xzp> [filter]        list names (idx, raw1, raw2, name)\n"
-                 "  xuiz extract <file.xzp> <outdir>       write names.txt + section.xuib\n"
-                 "  xuiz carve  <file.xzp> <outdir>        carve PNG/DDS images from data section\n"
-                 "  xuiz dump   <file.xzp> <off> <len>     hex dump\n";
+    std::cout << "  xuiz info    <file.xzp>                header + entry table summary\n"
+                 "  xuiz list    <file.xzp> [filter]       list entries (index, size, offset, name)\n"
+                 "  xuiz extract <file.xzp> <outdir>       extract every entry to its real name\n"
+                 "  xuiz pack    <indir> <out.xzp>         build an .xzp from a folder\n"
+                 "  xuiz dump    <file.xzp> <off> <len>    hex dump\n";
 }
 
 int XuizTool::run(const CommandContext& ctx) {
@@ -241,7 +319,7 @@ int XuizTool::run(const CommandContext& ctx) {
         if (cmd == "info") return cmdInfo(ctx.args);
         if (cmd == "list") return cmdList(ctx.args);
         if (cmd == "extract") return cmdExtract(ctx.args);
-        if (cmd == "carve") return cmdCarve(ctx.args);
+        if (cmd == "pack") return cmdPack(ctx.args);
         if (cmd == "dump") return cmdDump(ctx.args);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';

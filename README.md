@@ -69,9 +69,9 @@ A Cheat Engine style memory scanner and editor for the running title, over XBDM.
 
 ### Offline tools
 
-- **XUIZ / XZP**: inspect skin packages, list entries, extract files, carve images.
-- **XEX**: inspect XEX2 executable headers.
-- **NAND**: read-only NAND dump information, comparison, and string search.
+- **XUIZ / XZP**: parse the archive's entry table, list entries, extract every file to its real name and folder tree, and repack a folder back into an `.xzp`.
+- **XEX**: inspect a XEX2 executable. It walks the header and every optional header, and decodes execution info (title ID, media ID, version), import libraries, image base, entry point, original PE name, and encryption/compression, then dumps the security info area.
+- **NAND**: read-only NAND dump information (size, CRC32, erased-block count, text markers, validated bootloader headers), byte-level comparison, and string search. A bootloader name (CB/CD/CE/...) is only reported when it is the start of a coherent 0x20-byte bootloader header, so stray two-byte matches in unrelated data are not reported.
 
 ## How it is built
 

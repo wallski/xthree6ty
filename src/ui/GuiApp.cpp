@@ -554,6 +554,7 @@ struct UiState {
     char rawCommand[256]{};
 
     char xuizPath[MAX_PATH]{};
+    char xuizDir[MAX_PATH]{};
     char xexPath[MAX_PATH]{};
     char nandA[MAX_PATH]{};
     char nandB[MAX_PATH]{};
@@ -1554,11 +1555,13 @@ void drawHome(UiState& s, float height) {
 
     ImGui::BeginChild("##home_left", ImVec2(leftW, bodyH), true, 0);
     sectionTitle("YOUR XBOXES");
-    const float cardW = (ImGui::GetContentRegionAvail().x - kCardGap) * 0.5f;
-    int drawn = 0;
-    for (size_t i = 0; i < s.consoles.size() && drawn < 4; ++i) {
+    int removeIndex = -1;
+    for (size_t i = 0; i < s.consoles.size(); ++i) {
         const auto& c = s.consoles[i];
+        ImGui::PushID(static_cast<int>(i));
         const std::string label = c.name + "\n" + c.ip;
+        const float removeW = 80.0f;
+        const float cardW = ImGui::GetContentRegionAvail().x - removeW - ImGui::GetStyle().ItemSpacing.x;
         if (ImGui::Button(label.c_str(), ImVec2(cardW, kCardH))) {
             s.selected = static_cast<int>(i);
             s.screen = Screen::Console;
@@ -1567,10 +1570,17 @@ void drawHome(UiState& s, float height) {
             s.infoText = "Loading...\n";
             runTextJob(s, "info", "console", {"info", c.ip});
         }
-        if ((drawn & 1) == 0) ImGui::SameLine();
-        ++drawn;
+        ImGui::SameLine();
+        if (ImGui::Button("Remove", ImVec2(removeW, kCardH))) removeIndex = static_cast<int>(i);
+        ImGui::PopID();
+        ImGui::Spacing();
     }
-    if (drawn & 1) ImGui::NewLine();
+    if (removeIndex >= 0) {
+        s.consoles.erase(s.consoles.begin() + removeIndex);
+        if (s.selected == removeIndex) s.selected = -1;
+        else if (s.selected > removeIndex) --s.selected;
+        saveConsoles(s);
+    }
     if (s.consoles.empty()) ImGui::TextDisabled("No consoles saved yet.");
     ImGui::EndChild();
 
@@ -2863,13 +2873,22 @@ void drawTools(UiState& s, float height) {
     switch (s.tool) {
     case Tool::Xuiz:
         field("##xuiz", "XZP file", s.xuizPath, sizeof(s.xuizPath));
+        field("##xuizdir", "Folder", s.xuizDir, sizeof(s.xuizDir));
         if (ImGui::Button("Info", ImVec2(90, 0))) runTextJob(s, "tool", "xuiz", {"info", s.xuizPath});
         ImGui::SameLine();
         if (ImGui::Button("List", ImVec2(90, 0))) runTextJob(s, "tool", "xuiz", {"list", s.xuizPath});
         ImGui::SameLine();
         if (ImGui::Button("Extract", ImVec2(90, 0))) runTextJob(s, "tool", "xuiz", {"extract", s.xuizPath, "xuiz_out"});
+        if (ImGui::Button("Pack folder", ImVec2(120, 0))) {
+            if (!s.xuizDir[0]) {
+                s.toolLog = "Set Folder to the folder to pack (and XZP file for the output).";
+            } else {
+                const std::string out = s.xuizPath[0] ? std::string(s.xuizPath) : std::string(s.xuizDir) + ".xzp";
+                runTextJob(s, "tool", "xuiz", {"pack", s.xuizDir, out});
+            }
+        }
         ImGui::SameLine();
-        if (ImGui::Button("Carve", ImVec2(90, 0))) runTextJob(s, "tool", "xuiz", {"carve", s.xuizPath, "xuiz_out"});
+        ImGui::TextDisabled("Extract -> xuiz_out;  Pack reads Folder -> XZP file");
         break;
     case Tool::Xex:
         field("##xex", "XEX file", s.xexPath, sizeof(s.xexPath));
@@ -2898,6 +2917,10 @@ void drawHelpWindow(UiState& s) {
     ImGui::Begin("Command Reference", &s.showHelp, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
     ImGui::TextUnformatted("X360 Toolkit - actions & XBDM commands");
     ImGui::Separator();
+
+    sectionTitle("HOME");
+    ImGui::BulletText("Click a saved Xbox to open it; Remove deletes that saved entry (consoles.ini)");
+    ImGui::BulletText("Add console saves a name + IP address for next launch");
 
     sectionTitle("CONSOLE TAB");
     ImGui::BulletText("Refresh info - sends SYSTEMINFO and shows console details");
@@ -2949,7 +2972,7 @@ void drawHelpWindow(UiState& s) {
     ImGui::BulletText("REBOOT - reboot the console");
 
     sectionTitle("OFFLINE TOOLS");
-    ImGui::BulletText("XUIZ / XZP - info, list names, extract, carve images");
+    ImGui::BulletText("XUIZ / XZP - info, list entries, extract to real names/folders, repack");
     ImGui::BulletText("XEX - header info and embedded strings");
     ImGui::BulletText("NAND - read-only dump info, compare and strings");
 

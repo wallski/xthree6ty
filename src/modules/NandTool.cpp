@@ -38,6 +38,44 @@ std::string sizeLabel(size_t n) {
     return "unusual size";
 }
 
+// Every Xbox 360 bootloader (CB/CD/CE/CF/CG and devkit SB/SC/SD/SE) begins with
+// a 0x20-byte header: 2-char name, build/version words, entry point at +0x08,
+// length at +0x0C and a 16-byte salt/key at +0x10. A bare 2-byte "CB" match is
+// meaningless, so only accept it when the whole header is coherent.
+struct BootHeader {
+    char name[3] = {0, 0, 0};
+    uint16_t build = 0;
+    uint16_t version = 0;
+    uint16_t flags = 0;
+    uint32_t entry = 0;
+    uint32_t length = 0;
+};
+
+bool validBootHeader(const Buffer& d, size_t o, BootHeader& h) {
+    if (o + 0x20 > d.size()) return false;
+    const uint8_t c0 = d[o];
+    const uint8_t c1 = d[o + 1];
+    if (c0 < 'A' || c0 > 'Z' || c1 < 'A' || c1 > 'Z') return false;
+    const uint32_t length = bytes::u32be(d, o + 0x0c);
+    if (length < 0x40 || length > 0x01000000u) return false;
+    if ((length & 0xfu) != 0) return false;  // bootloaders are 0x10-aligned
+    if (bytes::u32be(d, o + 0x08) == 0xffffffffu) return false;
+    bool allFF = true, all00 = true;
+    for (size_t i = 0x10; i < 0x20; ++i) {
+        if (d[o + i] != 0xff) allFF = false;
+        if (d[o + i] != 0x00) all00 = false;
+    }
+    if (allFF || all00) return false;
+    h.name[0] = static_cast<char>(c0);
+    h.name[1] = static_cast<char>(c1);
+    h.build = bytes::u16be(d, o + 0x02);
+    h.version = bytes::u16be(d, o + 0x04);
+    h.flags = bytes::u16be(d, o + 0x06);
+    h.entry = bytes::u32be(d, o + 0x08);
+    h.length = length;
+    return true;
+}
+
 int cmdInfo(const std::vector<std::string>& a) {
     if (a.size() < 2) {
         std::cerr << "usage: x360tool nand info <dump.bin>\n";
@@ -61,7 +99,7 @@ int cmdInfo(const std::vector<std::string>& a) {
         std::cout << "Blocks          " << (d.size() / block) << " x 128 KiB, ~" << erased << " look erased\n";
     }
 
-    const std::string needles[] = {"XELL", "xell", "dashlaunch", "Aurora", "FSD", "XBOX", "CB", "CD", "CE"};
+    const std::string needles[] = {"XELL", "xell", "dashlaunch", "Aurora", "FSD", "XBOX"};
     std::cout << "\nMARKERS\n";
     for (const auto& needle : needles) {
         size_t count = 0;
@@ -85,6 +123,29 @@ int cmdInfo(const std::vector<std::string>& a) {
             std::cout << '\n';
         }
     }
+
+    // CB/CD/CE/... are 2-char names; only treat a match as a bootloader when it
+    // is the start of a coherent 0x20-byte bootloader header (entry, length, salt).
+    std::cout << "\nBOOTLOADERS (validated headers)\n";
+    static const char* bnames[] = {"CB", "CD", "CE", "CF", "CG", "SB", "SC", "SD", "SE"};
+    bool anyBoot = false;
+    for (const char* nm : bnames) {
+        const uint8_t b0 = static_cast<uint8_t>(nm[0]);
+        const uint8_t b1 = static_cast<uint8_t>(nm[1]);
+        size_t hits = 0;
+        for (size_t i = 0; i + 0x20 <= d.size(); ++i) {
+            if (d[i] != b0 || d[i + 1] != b1) continue;
+            BootHeader h;
+            if (!validBootHeader(d, i, h)) continue;
+            std::cout << "  " << h.name << " @ 0x" << std::hex << i << std::dec
+                      << "  build " << h.build << "  ver " << h.version
+                      << "  entry 0x" << std::hex << h.entry << std::dec
+                      << "  len 0x" << std::hex << h.length << std::dec << '\n';
+            anyBoot = true;
+            if (++hits >= 8) break;
+        }
+    }
+    if (!anyBoot) std::cout << "  (none found)\n";
     return 0;
 }
 

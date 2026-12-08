@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -59,6 +61,22 @@ inline std::string utf16le(const Buffer& d, size_t o, size_t charCount) {
     out.reserve(charCount);
     for (size_t i = 0; i < charCount; ++i) {
         const uint16_t c = u16le(d, o + i * 2);
+        if (c == 0) break;
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('?');
+        }
+    }
+    return out;
+}
+
+inline std::string utf16be(const Buffer& d, size_t o, size_t charCount) {
+    require(d, o, charCount * 2);
+    std::string out;
+    out.reserve(charCount);
+    for (size_t i = 0; i < charCount; ++i) {
+        const uint16_t c = u16be(d, o + i * 2);
         if (c == 0) break;
         if (c < 0x80) {
             out.push_back(static_cast<char>(c));
